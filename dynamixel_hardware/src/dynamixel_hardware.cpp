@@ -48,6 +48,9 @@ constexpr const char * const kExtraJointParameters[] = {
   "Position_D_Gain",
   "Velocity_P_Gain",
   "Velocity_I_Gain",
+  "Goal_Current",
+  "Goal_Position"
+
 };
 
 CallbackReturn DynamixelHardware::on_init(const hardware_interface::HardwareInfo & info)
@@ -72,24 +75,27 @@ CallbackReturn DynamixelHardware::on_init(const hardware_interface::HardwareInfo
     joints_[i].prev_command.velocity = joints_[i].command.velocity;
     joints_[i].prev_command.effort = joints_[i].command.effort;
     RCLCPP_INFO(rclcpp::get_logger(kDynamixelHardware), "joint_id %d: %d", i, joint_ids_[i]);
+
+    try {
+      const std::string mode_str = info_.joints[i].parameters.at("control_mode");
+      joints_[i].control_mode = control_modes.at(mode_str);
+    } catch (const std::out_of_range &) {
+      RCLCPP_FATAL(
+        rclcpp::get_logger(kDynamixelHardware),
+        "Parameter 'control_mode' not set for joint '%s'", info_.joints[i].name.c_str());
+      return CallbackReturn::ERROR;
+    }
+
+    RCLCPP_INFO(
+      rclcpp::get_logger(kDynamixelHardware),
+      "Joint '%s' (ID: %d) is in '%s' control mode.",
+      info_.joints[i].name.c_str(), joint_ids_[i], info_.joints[i].parameters.at("control_mode").c_str()
+    );
+
   }
   auto usb_port = info_.hardware_parameters.at("usb_port");
   auto baud_rate = std::stoi(info_.hardware_parameters.at("baud_rate"));
   const char * log = nullptr;
-
-  auto it = info_.hardware_parameters.find("control_mode");
-  if (it == info_.hardware_parameters.end())
-  {
-    RCLCPP_FATAL(
-      rclcpp::get_logger(
-        kDynamixelHardware),
-      "Parameter 'control_mode' not set. Valid values are effort, velocity, position.");
-    return hardware_interface::CallbackReturn::ERROR;
-  }
-  else
-  {
-    control_mode_ = control_modes.at(it->second);
-  }
 
   RCLCPP_INFO(rclcpp::get_logger(kDynamixelHardware), "usb_port: %s", usb_port.c_str());
   RCLCPP_INFO(rclcpp::get_logger(kDynamixelHardware), "baud_rate: %d", baud_rate);
@@ -108,7 +114,15 @@ CallbackReturn DynamixelHardware::on_init(const hardware_interface::HardwareInfo
   }
 
   enable_torque(false);
-  set_control_mode(control_mode_);
+
+  for (uint i = 0; i < info_.joints.size(); ++i) {
+  if (set_control_mode(joint_ids_[i], joints_[i].control_mode) != return_type::OK) {
+      RCLCPP_FATAL(
+          rclcpp::get_logger(kDynamixelHardware),
+          "Failed to set control mode for joint ID %d", joint_ids_[i]);
+      return CallbackReturn::ERROR;
+  }
+}
 
   const ControlItem * goal_position =
     dynamixel_workbench_.getItemInfo(joint_ids_[0], kGoalPositionItem);
@@ -313,29 +327,87 @@ return_type DynamixelHardware::write(
   const rclcpp::Time & /* time */,
   const rclcpp::Duration & /* period */)
 {
-  if(!activated_)
+  if(!activated_) 
   {
     return return_type::OK;
   }
-  switch (control_mode_) {
-    case ControlMode::Velocity:
-      set_joint_velocities();
-      return return_type::OK;
-      break;
-    case ControlMode::Position:
-      set_joint_positions();
-      return return_type::OK;
-      break;
-    case ControlMode::Current:
-      set_joint_currents();
-      return return_type::OK;
-      break;
-    default:  // effort, etc
-      RCLCPP_ERROR(rclcpp::get_logger(kDynamixelHardware), "Control mode not implemented");
-      return return_type::ERROR;
-      break;
+  const char * log_msg = nullptr;
+
+  std::vector<uint8_t> position_joint_ids;
+  std::vector<int32_t> position_commands;
+
+  std::vector<uint8_t> velocity_joint_ids;
+  std::vector<int32_t> velocity_commands;
+
+  std::vector<uint8_t> current_joint_ids;
+  std::vector<int32_t> current_commands;
+
+  std::vector<uint8_t> current_based_position_joint_ids;
+
+  for (uint i = 0; i < joints_.size(); ++i) {
+    if (std::isnan(joints_[i].command.position) && std::isnan(joints_[i].command.velocity) && std::isnan(joints_[i].command.effort)) {
+        continue;
+    }
+
+    switch (joints_[i].control_mode) {
+      case ControlMode::Position:
+        position_joint_ids.push_back(joint_ids_[i]);
+        position_commands.push_back(dynamixel_workbench_.convertRadian2Value(joint_ids_[i], joints_[i].command.position));
+        break;
+
+      case ControlMode::Velocity:
+        velocity_joint_ids.push_back(joint_ids_[i]);
+        velocity_commands.push_back(dynamixel_workbench_.convertVelocity2Value(joint_ids_[i], joints_[i].command.velocity));
+        break;
+
+      case ControlMode::Current:
+        current_joint_ids.push_back(joint_ids_[i]);
+        current_commands.push_back(dynamixel_workbench_.convertCurrent2Value(joints_[i].command.effort));
+        break;
+
+      case ControlMode::ExtendedPosition:
+        position_joint_ids.push_back(joint_ids_[i]);
+        position_commands.push_back(dynamixel_workbench_.convertRadian2Value(joint_ids_[i], joints_[i].command.position));
+        break;
+
+      case ControlMode::CurrentBasedPosition:
+        {
+          int32_t position_value = dynamixel_workbench_.convertRadian2Value(joint_ids_[i], joints_[i].command.position);
+          dynamixel_workbench_.goalPosition(joint_ids_[i], position_value, &log_msg);
+        }
+        break;
+      default:
+        break;
+    }
   }
+
+  if (!position_joint_ids.empty()) {
+    if (!dynamixel_workbench_.syncWrite(kGoalPositionIndex, position_joint_ids.data(), position_joint_ids.size(), position_commands.data(), 1, &log_msg)) {
+      RCLCPP_ERROR(rclcpp::get_logger(kDynamixelHardware), "Position SyncWrite failed: %s", log_msg);
+    }
+  }
+
+  if (!velocity_joint_ids.empty()) {
+    if (!dynamixel_workbench_.syncWrite(kGoalVelocityIndex, velocity_joint_ids.data(), velocity_joint_ids.size(), velocity_commands.data(), 1, &log_msg)) {
+      RCLCPP_ERROR(rclcpp::get_logger(kDynamixelHardware), "Velocity SyncWrite failed: %s", log_msg);
+    }
+  }
+
+  if (!current_joint_ids.empty()) {
+     if (!dynamixel_workbench_.syncWrite(kGoalCurrentIndex, current_joint_ids.data(), current_joint_ids.size(), current_commands.data(), 1, &log_msg)) {
+      RCLCPP_ERROR(rclcpp::get_logger(kDynamixelHardware), "Current SyncWrite failed: %s", log_msg);
+    }
+  }
+
+  if (!current_based_position_joint_ids.empty()) {
+     if (!dynamixel_workbench_.syncWrite(kGoalCurrentIndex, current_joint_ids.data(), current_joint_ids.size(), current_commands.data(), 1, &log_msg)) {
+      RCLCPP_ERROR(rclcpp::get_logger(kDynamixelHardware), "Current SyncWrite failed: %s", log_msg);
+    }
+  }
+
+  return hardware_interface::return_type::OK;
 }
+
 
 return_type DynamixelHardware::enable_torque(const bool enabled)
 {
@@ -363,59 +435,78 @@ return_type DynamixelHardware::enable_torque(const bool enabled)
   return return_type::OK;
 }
 
-return_type DynamixelHardware::set_control_mode(const ControlMode & mode)
+hardware_interface::return_type DynamixelHardware::set_control_mode(const uint8_t joint_id, const ControlMode & mode)
 {
   const char * log = nullptr;
 
-  if (mode == ControlMode::Velocity) {
-    for (uint i = 0; i < joint_ids_.size(); ++i) {
-      if (!dynamixel_workbench_.setVelocityControlMode(joint_ids_[i], &log)) {
+  switch (mode) {
+    case ControlMode::Velocity:
+      if (!dynamixel_workbench_.setVelocityControlMode(joint_id, &log)) {
         RCLCPP_FATAL(rclcpp::get_logger(kDynamixelHardware), "%s", log);
-        return return_type::ERROR;
+        return hardware_interface::return_type::ERROR;
       }
-    }
-    control_mode_ = ControlMode::Velocity;
-    set_joint_params();
-    RCLCPP_INFO(rclcpp::get_logger(kDynamixelHardware), "Velocity control");
-    
-    return return_type::OK;
-  }
+      RCLCPP_INFO(
+        rclcpp::get_logger(kDynamixelHardware),
+        "Joint ID [%d] set to Velocity Control.", joint_id);
+      break;
 
-  if (mode == ControlMode::Position) {
-    for (uint i = 0; i < joint_ids_.size(); ++i) {
-      if (!dynamixel_workbench_.setPositionControlMode(joint_ids_[i], &log)) {
+    case ControlMode::Position:
+      if (!dynamixel_workbench_.setPositionControlMode(joint_id, &log)) {
         RCLCPP_FATAL(rclcpp::get_logger(kDynamixelHardware), "%s", log);
-        return return_type::ERROR;
+        return hardware_interface::return_type::ERROR;
       }
-    }
-    control_mode_ = ControlMode::Position;
-    set_joint_params();
-    RCLCPP_INFO(rclcpp::get_logger(kDynamixelHardware), "Position control");
+      RCLCPP_INFO(
+        rclcpp::get_logger(kDynamixelHardware),
+        "Joint ID [%d] set to Position Control.", joint_id);
+      break;
 
-    return return_type::OK;
-  }
-
-  if (mode == ControlMode::Current) {
-    for (uint i = 0; i < joint_ids_.size(); ++i) {
-      if (!dynamixel_workbench_.setTorqueControlMode(joint_ids_[i], &log)) {
+    case ControlMode::Current:
+      if (!dynamixel_workbench_.setTorqueControlMode(joint_id, &log)) {
         RCLCPP_FATAL(rclcpp::get_logger(kDynamixelHardware), "%s", log);
-        return return_type::ERROR;
+        return hardware_interface::return_type::ERROR;
       }
-    }
-    control_mode_ = ControlMode::Current;
-    set_joint_params();
-    RCLCPP_INFO(rclcpp::get_logger(kDynamixelHardware), "Current Control");
+      RCLCPP_INFO(
+        rclcpp::get_logger(kDynamixelHardware),
+        "Joint ID [%d] set to Current/Torque Control.", joint_id);
+      break;
 
-    return return_type::OK;
+    case ControlMode::CurrentBasedPosition:
+      if (!dynamixel_workbench_.setCurrentBasedPositionControlMode(joint_id, &log)) {
+        RCLCPP_FATAL(rclcpp::get_logger(kDynamixelHardware), "%s", log);
+        return hardware_interface::return_type::ERROR;
+      }
+      RCLCPP_INFO(
+        rclcpp::get_logger(kDynamixelHardware),
+        "Joint ID [%d] set to Current Based Position Control.", joint_id);
+      break;
+
+    case ControlMode::ExtendedPosition:
+      if (!dynamixel_workbench_.setExtendedPositionControlMode(joint_id, &log)) {
+        RCLCPP_FATAL(rclcpp::get_logger(kDynamixelHardware), "%s", log);
+        return hardware_interface::return_type::ERROR;
+      }
+      RCLCPP_INFO(
+        rclcpp::get_logger(kDynamixelHardware),
+        "Joint ID [%d] set to Extended Position Control.", joint_id);
+      break;
+
+
+    case ControlMode::None:
+      RCLCPP_WARN(
+        rclcpp::get_logger(kDynamixelHardware),
+        "Joint ID [%d] has no control mode specified. It will remain in its current state.", joint_id);
+      break;
+
+    default:
+      RCLCPP_FATAL(
+        rclcpp::get_logger(kDynamixelHardware),
+        "Control mode for Joint ID [%d] is not implemented!", joint_id);
+      return hardware_interface::return_type::ERROR;
   }
 
-  if (mode == ControlMode::None) {
-    RCLCPP_WARN(rclcpp::get_logger(kDynamixelHardware), "No control Mode");
-    return return_type::OK;
+  set_joint_params_for_joint(joint_id);
 
-  }
-  RCLCPP_FATAL(rclcpp::get_logger(kDynamixelHardware), "Only position/velocity control are implemented");
-  return return_type::ERROR;
+  return hardware_interface::return_type::OK;
 }
 
 return_type DynamixelHardware::reset_command()
@@ -485,21 +576,64 @@ CallbackReturn DynamixelHardware::set_joint_currents()
   }
   return CallbackReturn::SUCCESS;
 }
-CallbackReturn DynamixelHardware::set_joint_params()
+
+CallbackReturn DynamixelHardware::set_joint_currents_based_position()
 {
   const char * log = nullptr;
-  for (uint i = 0; i < info_.joints.size(); ++i) {
-    for (auto paramName : kExtraJointParameters) {
-      if (info_.joints[i].parameters.find(paramName) != info_.joints[i].parameters.end()) {
-        auto value = std::stoi(info_.joints[i].parameters.at(paramName));
-        if (!dynamixel_workbench_.itemWrite(joint_ids_[i], paramName, value, &log)) {
-          RCLCPP_FATAL(rclcpp::get_logger(kDynamixelHardware), "%s", log);
-          return CallbackReturn::ERROR;
-        }
-        RCLCPP_INFO(
-          rclcpp::get_logger(
-            kDynamixelHardware), "%s set to %d for joint %d", paramName, value, i);
+  
+  std::vector<int32_t> position_commands(info_.joints.size(), 0);
+  std::vector<int32_t> current_commands(info_.joints.size(), 0);
+  
+  std::vector<uint8_t> ids(info_.joints.size(), 0);
+
+  std::copy(joint_ids_.begin(), joint_ids_.end(), ids.begin());
+
+  for (uint i = 0; i < ids.size(); i++) {
+    position_commands[i] = dynamixel_workbench_.convertRadian2Value(ids[i], joints_[i].command.position);
+    current_commands[i] = dynamixel_workbench_.convertCurrent2Value(ids[i], static_cast<float>(joints_[i].command.effort));
+  }
+  
+  bool current_write_fail = !dynamixel_workbench_.syncWrite(
+        kGoalCurrentIndex, ids.data(), ids.size(), current_commands.data(), 1, &log);
+  if (current_write_fail) {
+    RCLCPP_ERROR(rclcpp::get_logger(kDynamixelHardware), "Failed to write Goal Current: %s", log);
+  }
+
+  bool position_write_fail = !dynamixel_workbench_.syncWrite(
+        kGoalPositionIndex, ids.data(), ids.size(), position_commands.data(), 1, &log);
+  if (position_write_fail) {
+    RCLCPP_ERROR(rclcpp::get_logger(kDynamixelHardware), "Failed to write Goal Position: %s", log);
+  }
+
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn DynamixelHardware::set_joint_params_for_joint(const uint8_t joint_id)
+{
+  const char * log = nullptr;
+
+  auto it = std::find(joint_ids_.begin(), joint_ids_.end(), joint_id);
+
+  if (it == joint_ids_.end()) {
+    RCLCPP_ERROR(
+      rclcpp::get_logger(kDynamixelHardware),
+      "Joint with ID %d not found in the list of configured joints.", joint_id);
+    return CallbackReturn::ERROR;
+  }
+
+  const uint joint_index = std::distance(joint_ids_.begin(), it);
+
+  for (const auto & paramName : kExtraJointParameters){
+    if (info_.joints[joint_index].parameters.find(paramName) != info_.joints[joint_index].parameters.end()){
+      auto value = std::stoi(info_.joints[joint_index].parameters.at(paramName));
+      if (!dynamixel_workbench_.itemWrite(joint_id, paramName, value, &log)) {
+        RCLCPP_FATAL(rclcpp::get_logger(kDynamixelHardware), "%s", log);
+        return CallbackReturn::ERROR;
       }
+      RCLCPP_INFO(
+        rclcpp::get_logger(
+          kDynamixelHardware),"Parameter '%s' set to %d for joint ID %d",
+        paramName, value, joint_id);
     }
   }
   return CallbackReturn::SUCCESS;
